@@ -1,0 +1,7 @@
+pandas_friendly/
+.ipynb_checkpoints/
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+Thumbs.db

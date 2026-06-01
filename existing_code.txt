@@ -1,0 +1,606 @@
+# Cell 1: Import Libraries
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.datasets import make_classification, load_iris
+from sklearn.model_selection import train_test_split
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.metrics import confusion_matrix, accuracy_score, classification_report
+import time
+from typing import Tuple
+
+print("Libraries imported successfully!")
+
+
+# Cell 2: Create Mask Matrix (Helper Function)
+def create_mask_matrix(depth: int) -> np.ndarray:
+    """
+    Creates a mask matrix M of dimensions (S_leaf × S_inner) for a complete binary tree.
+    Each element indicates if a leaf is on the left (-1), right (+1), or not on the path (0)
+    of each inner node.
+
+    Parameters:
+    - depth: tree depth
+
+    Returns:
+    - M: mask matrix of shape (2^depth, 2^depth - 1)
+    """
+    S_i = 2**depth - 1  # number of inner nodes
+    S_l = 2**depth      # number of leaves
+    M = np.zeros((S_l, S_i))
+
+    # Initialize first row with path to leftmost leaf (all left paths)
+    for j in range(depth):
+        M[0, j] = -1
+
+    # Generate mask for each leaf
+    for i in range(1, S_l):
+        M[i, :] = M[i-1, :]  # Copy previous row
+        last_pos = 0
+
+        # Find rightmost -1 and change it to +1
+        for j in range(S_i):
+            if M[i-1, last_pos] == -1:
+                M[i, last_pos] = 1
+                break
+            last_pos += 1
+
+        # Zero out positions after the changed one and continue
+        inv_count = 0
+        for j in range(S_i - 1, -1, -1):
+            if M[i-1, j] == 1:
+                M[i, j] = 0
+                if last_pos + 1 + inv_count < S_i:
+                    M[i, last_pos + 1 + inv_count] = -1
+                    inv_count += 1
+            else:
+                break
+
+        # Invert remaining -1s at the beginning
+        for j in range(last_pos):
+            if M[i, j] == -1:
+                M[i, j] = 1
+
+    return M
+
+
+# Cell 3: Matrix-Based Decision Tree Evaluation (Main Algorithm)
+class MatrixTreeEvaluator:
+    """
+    Implements fully matrix-based fitness evaluation for decision trees.
+    Based on Algorithm 1 from the paper.
+    """
+
+    def __init__(self, depth: int):
+        """
+        Initialize the evaluator with tree depth.
+
+        Parameters:
+        - depth: tree depth (determines tree structure)
+        """
+        self.depth = depth
+        self.S_i = 2**depth - 1  # number of inner nodes (splits)
+        self.S_l = 2**depth      # number of leaves
+        self.M = create_mask_matrix(depth)  # Pre-compute mask matrix
+        self.leaf_labels = None
+        self.classes_ = None
+
+    def matrix_eval(self, X: np.ndarray, y: np.ndarray, W: np.ndarray) -> Tuple[np.ndarray, float]:
+        """
+        Evaluate a decision tree using fully matrix-based operations.
+        Implements Algorithm 1 from the paper.
+
+        Parameters:
+        - X: dataset matrix of shape (N, P+1) with bias column
+        - y: labels of shape (N,)
+        - W: weight matrix of shape (S_i, P+1) where S_i = 2^depth - 1
+
+        Returns:
+        - leaf_labels: optimal labels for each leaf (L*)
+        - accuracy: accuracy of the tree on the dataset
+        """
+        N = X.shape[0]
+        C = len(np.unique(y))
+        self.classes_ = np.unique(y)
+
+        # Step 1: Compute Z = sign(WX^T)
+        # Z indicates which path (left=-1, right=+1) each observation takes at each node
+        Z = np.sign(W @ X.T)
+        Z[Z == 0] = -1  # Tie-breaking: treat 0 as left path (-1)
+
+        # Step 2: Compute Q = clip(MZ - (depth-1))
+        # Q is a one-hot matrix indicating which leaf each observation reaches
+        MZ = self.M @ Z
+        Q = np.clip(MZ - (self.depth - 1), 0, 1)
+
+        # Step 3: Build Y matrix by repeating labels
+        Y = np.tile(y, (self.S_l, 1))  # Shape: (S_l, N)
+
+        # Step 4: Compute R matrix using Hadamard product and bincount
+        # R[j, k] = count of class k observations in leaf j
+        R = np.zeros((self.S_l, C))
+
+        # Element-wise multiplication: Y ⊙ Q
+        Y_Q = Y * Q
+
+        # Count observations of each class in each leaf
+        for class_idx, class_label in enumerate(self.classes_):
+            # Create indicator for this class
+            class_indicator = (y == class_label).astype(float)
+            class_counts = np.zeros(self.S_l)
+
+            for leaf_idx in range(self.S_l):
+                # Sum observations of this class that fall into this leaf
+                class_counts[leaf_idx] = np.sum((Y_Q[leaf_idx, :] == class_label) *
+                                                 (Q[leaf_idx, :] > 0))
+            R[:, class_idx] = class_counts
+
+        # Step 5: Compute optimal leaf labels (L*) as argmax
+        leaf_labels = np.argmax(R, axis=1)
+        leaf_labels = self.classes_[leaf_labels]
+
+        # Step 6: Compute accuracy
+        max_per_leaf = np.max(R, axis=1)
+        accuracy = np.sum(max_per_leaf) / N
+
+        self.leaf_labels = leaf_labels
+
+        return leaf_labels, accuracy
+
+    def predict(self, X: np.ndarray, W: np.ndarray) -> np.ndarray:
+        """
+        Make predictions using the weight matrix.
+
+        Parameters:
+        - X: dataset matrix of shape (N, P+1)
+        - W: weight matrix
+
+        Returns:
+        - predictions: predicted labels
+        """
+        if self.leaf_labels is None:
+            raise ValueError("Model must be trained first (call matrix_eval)")
+
+        # Compute leaf indices for each observation
+        Z = np.sign(W @ X.T)
+        Z[Z == 0] = -1
+
+        MZ = self.M @ Z
+        Q = np.clip(MZ - (self.depth - 1), 0, 1)
+
+        # Find leaf index for each observation
+        leaf_indices = np.argmax(Q, axis=0)
+
+        # Get predictions from leaf labels
+        predictions = self.leaf_labels[leaf_indices]
+
+        return predictions
+
+
+# Cell 4: Traditional Tree Evaluation (For Comparison)
+def traditional_tree_eval(X: np.ndarray, y: np.ndarray, W: np.ndarray,
+                          M: np.ndarray, depth: int) -> Tuple[np.ndarray, float]:
+    """
+    Traditional if-based tree evaluation using sequential node traversal.
+    For comparison purposes.
+
+    Parameters:
+    - X: dataset matrix
+    - y: labels
+    - W: weight matrix
+    - M: mask matrix
+    - depth: tree depth
+
+    Returns:
+    - predictions: predicted labels
+    - accuracy: accuracy score
+    """
+    S_l = 2**depth
+    S_i = 2**depth - 1
+    N = X.shape[0]
+
+    predictions = np.zeros(N, dtype=int)
+
+    for obs_idx in range(N):
+        x = X[obs_idx]
+        node_idx = 0  # Start from root
+
+        # Traverse tree using if-based conditions
+        for level in range(depth):
+            split_value = W[node_idx] @ x
+
+            if split_value <= 0:  # Go left
+                node_idx = 2 * node_idx + 1
+            else:  # Go right
+                node_idx = 2 * node_idx + 2
+
+        # Convert node index to leaf index and count classes
+        leaf_idx = node_idx - S_i
+
+        # Count class labels in this leaf from training data
+        # (In practice, this would be stored during training)
+        leaf_obs_indices = []
+        for i in range(N):
+            xi = X[i]
+            ni = 0
+            for level in range(depth):
+                sv = W[ni] @ xi
+                ni = 2 * ni + 1 if sv <= 0 else 2 * ni + 2
+            if ni - S_i == leaf_idx:
+                leaf_obs_indices.append(i)
+
+        if leaf_obs_indices:
+            predictions[obs_idx] = np.bincount(y[leaf_obs_indices]).argmax()
+        else:
+            predictions[obs_idx] = 0
+
+    accuracy = accuracy_score(y, predictions)
+
+    return predictions, accuracy
+
+
+# Cell 5: Generate Synthetic Dataset
+def create_dataset(n_samples=1000, n_features=10, n_classes=3, random_state=42):
+    """
+    Create a synthetic classification dataset.
+
+    Parameters:
+    - n_samples: number of samples
+    - n_features: number of features
+    - n_classes: number of classes
+    - random_state: random seed
+
+    Returns:
+    - X: feature matrix
+    - y: labels
+    """
+    X, y = make_classification(n_samples=n_samples, n_features=n_features,
+                               n_informative=n_features-2, n_redundant=2,
+                               n_classes=n_classes, n_clusters_per_class=1,
+                               random_state=random_state)
+
+    # Normalize features
+    X = (X - X.mean(axis=0)) / (X.std(axis=0) + 1e-8)
+
+    return X, y
+
+
+# Cell 6: Create Train/Test Split and Add Bias Column
+# Generate data
+X, y = create_dataset(n_samples=500, n_features=8, n_classes=3)
+X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.3,
+                                                      random_state=42)
+
+# Add bias column (x_0 = 1)
+X_train_bias = np.column_stack([np.ones(X_train.shape[0]), X_train])
+X_test_bias = np.column_stack([np.ones(X_test.shape[0]), X_test])
+
+print(f"Training set shape: {X_train_bias.shape}")
+print(f"Test set shape: {X_test_bias.shape}")
+print(f"Number of classes: {len(np.unique(y_train))}")
+
+
+# Cell 7: Train Sklearn Decision Tree and Extract Weights
+def sklearn_tree_to_weights(tree_model, X_train, depth):
+    """
+    Extract weights from sklearn tree and convert to matrix format.
+    Properly extracts feature indices, thresholds, and creates weight matrix.
+
+    Parameters:
+    - tree_model: fitted sklearn DecisionTreeClassifier
+    - X_train: training data with bias column
+    - depth: desired tree depth
+
+    Returns:
+    - W: weight matrix of shape (S_i, P+1) representing the tree structure
+    """
+    S_i = 2**depth - 1
+    P = X_train.shape[1]
+
+    # Initialize weight matrix
+    W = np.zeros((S_i, P))
+
+    # Extract tree structure from sklearn
+    tree = tree_model.tree_
+    feature = tree.feature
+    threshold = tree.threshold
+
+    # Traverse tree and extract split parameters
+    # Map sklearn node indices to matrix-based indices
+    for sklearn_node_idx in range(len(feature)):
+        if feature[sklearn_node_idx] != -2:  # Not a leaf
+            # Get feature and threshold
+            feat_idx = feature[sklearn_node_idx]
+            thresh = threshold[sklearn_node_idx]
+
+            # Map sklearn node index to weight matrix row index
+            # (for complete trees, this is sequential in pre-order)
+            if sklearn_node_idx < S_i:
+                # Create univariate split: x_j <= c becomes w_0 + w_j * x_j <= 0
+                # So: w_0 = -c, w_j = 1, others = 0
+                W[sklearn_node_idx, 0] = -thresh  # bias term
+                W[sklearn_node_idx, feat_idx + 1] = 1.0  # feature weight (+1 for bias column)
+
+    # Normalize weights to prevent numerical issues
+    for i in range(S_i):
+        row_norm = np.linalg.norm(W[i, :])
+        if row_norm > 0:
+            W[i, :] = W[i, :] / row_norm
+
+    return W
+
+
+# Train sklearn tree
+depth = 2
+sklearn_tree = DecisionTreeClassifier(max_depth=depth, random_state=42)
+sklearn_tree.fit(X_train, y_train)
+sklearn_pred = sklearn_tree.predict(X_test)
+sklearn_accuracy = accuracy_score(y_test, sklearn_pred)
+
+print(f"Sklearn Decision Tree Accuracy: {sklearn_accuracy:.4f}")
+
+# Extract weights from sklearn tree
+W = sklearn_tree_to_weights(sklearn_tree, X_train_bias, depth)
+print(f"Weight matrix shape: {W.shape}")
+
+# Optimize weights using gradient-free search for better accuracy
+def optimize_weights_grid_search(X_train, y_train, W_init, evaluator,
+                                 n_iter=50, learning_rate=0.1):
+    """
+    Simple grid search to optimize weights by trying random perturbations.
+    This simulates the evolutionary optimization from the paper.
+    """
+    W_best = W_init.copy()
+
+    # Initial evaluation
+    _, best_acc = evaluator.matrix_eval(X_train, y_train, W_best)
+
+    print(f"\nOptimizing weights (initial accuracy: {best_acc:.4f})...")
+
+    for iteration in range(n_iter):
+        # Try random perturbations
+        W_candidate = W_best + np.random.randn(*W_best.shape) * learning_rate
+
+        # Normalize to prevent divergence
+        for i in range(W_candidate.shape[0]):
+            norm = np.linalg.norm(W_candidate[i, :])
+            if norm > 0:
+                W_candidate[i, :] = W_candidate[i, :] / norm
+
+        # Evaluate candidate
+        _, acc = evaluator.matrix_eval(X_train, y_train, W_candidate)
+
+        # Keep better solution
+        if acc > best_acc:
+            W_best = W_candidate.copy()
+            best_acc = acc
+            if (iteration + 1) % 10 == 0:
+                print(f"  Iteration {iteration+1}: Accuracy = {best_acc:.4f}")
+
+    return W_best
+
+# Initialize evaluator for optimization
+evaluator_opt = MatrixTreeEvaluator(depth=depth)
+
+# Optimize weights
+W = optimize_weights_grid_search(X_train_bias, y_train, W, evaluator_opt,
+                                 n_iter=100, learning_rate=0.15)
+
+
+# Cell 8: Evaluate using Matrix-Based Method
+print("\n" + "="*60)
+print("MATRIX-BASED EVALUATION")
+print("="*60)
+
+# Initialize evaluator
+evaluator = MatrixTreeEvaluator(depth=depth)
+
+# Train on training data
+start_time = time.time()
+leaf_labels_train, train_accuracy_matrix = evaluator.matrix_eval(X_train_bias, y_train, W)
+matrix_train_time = time.time() - start_time
+
+print(f"\nTraining on {X_train.shape[0]} samples:")
+print(f"  Accuracy: {train_accuracy_matrix:.4f}")
+print(f"  Time: {matrix_train_time*1000:.4f} ms")
+print(f"  Leaf labels: {leaf_labels_train}")
+
+# Predict on test data
+start_time = time.time()
+matrix_pred = evaluator.predict(X_test_bias, W)
+matrix_pred_time = time.time() - start_time
+
+matrix_accuracy = accuracy_score(y_test, matrix_pred)
+
+print(f"\nPrediction on {X_test.shape[0]} samples:")
+print(f"  Accuracy: {matrix_accuracy:.4f}")
+print(f"  Time: {matrix_pred_time*1000:.4f} ms")
+
+
+# Cell 9: Evaluate using Traditional Method (For Comparison)
+print("\n" + "="*60)
+print("TRADITIONAL TREE EVALUATION")
+print("="*60)
+
+start_time = time.time()
+traditional_train_pred, traditional_train_acc = traditional_tree_eval(
+    X_train_bias, y_train, W, evaluator.M, depth)
+traditional_train_time = time.time() - start_time
+
+print(f"\nTraining on {X_train.shape[0]} samples:")
+print(f"  Accuracy: {traditional_train_acc:.4f}")
+print(f"  Time: {traditional_train_time*1000:.4f} ms")
+
+start_time = time.time()
+traditional_test_pred, traditional_test_acc = traditional_tree_eval(
+    X_test_bias, y_test, W, evaluator.M, depth)
+traditional_test_time = time.time() - start_time
+
+print(f"\nPrediction on {X_test.shape[0]} samples:")
+print(f"  Accuracy: {traditional_test_acc:.4f}")
+print(f"  Time: {traditional_test_time*1000:.4f} ms")
+
+
+# Cell 10: Speed Comparison Summary
+print("\n" + "="*60)
+print("SPEED COMPARISON")
+print("="*60)
+
+speedup_train = traditional_train_time / matrix_train_time if matrix_train_time > 0 else 0
+speedup_pred = traditional_test_time / matrix_pred_time if matrix_pred_time > 0 else 0
+
+print(f"\nTraining Phase:")
+print(f"  Traditional: {traditional_train_time*1000:.4f} ms")
+print(f"  Matrix-based: {matrix_train_time*1000:.4f} ms")
+print(f"  Speedup: {speedup_train:.2f}x")
+
+print(f"\nPrediction Phase:")
+print(f"  Traditional: {traditional_test_time*1000:.4f} ms")
+print(f"  Matrix-based: {matrix_pred_time*1000:.4f} ms")
+print(f"  Speedup: {speedup_pred:.2f}x")
+
+
+# Cell 11: Generate Confusion Matrices
+from sklearn.metrics import confusion_matrix
+
+print("\n" + "="*60)
+print("CONFUSION MATRICES - TEST SET")
+print("="*60)
+
+cm_matrix = confusion_matrix(y_test, matrix_pred)
+cm_sklearn = confusion_matrix(y_test, sklearn_pred)
+
+print("\nMatrix-based Method:")
+print(cm_matrix)
+
+print("\nSklearn Method:")
+print(cm_sklearn)
+
+# Classification reports
+print("\n" + "="*60)
+print("CLASSIFICATION REPORTS - TEST SET")
+print("="*60)
+
+print("\nMatrix-based Method:")
+print(classification_report(y_test, matrix_pred,
+                          target_names=[f"Class {i}" for i in np.unique(y_test)]))
+
+print("\nSklearn Method:")
+print(classification_report(y_test, sklearn_pred,
+                          target_names=[f"Class {i}" for i in np.unique(y_test)]))
+
+
+# Cell 12: Visualization - Confusion Matrices
+fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+
+# Matrix-based confusion matrix
+sns.heatmap(cm_matrix, annot=True, fmt='d', cmap='Blues', ax=axes[0],
+            xticklabels=np.unique(y_test), yticklabels=np.unique(y_test))
+axes[0].set_title(f'Matrix-Based Method\nAccuracy: {matrix_accuracy:.4f}', fontsize=12, fontweight='bold')
+axes[0].set_ylabel('True Label')
+axes[0].set_xlabel('Predicted Label')
+
+# Sklearn confusion matrix
+sns.heatmap(cm_sklearn, annot=True, fmt='d', cmap='Greens', ax=axes[1],
+            xticklabels=np.unique(y_test), yticklabels=np.unique(y_test))
+axes[1].set_title(f'Sklearn Tree Method\nAccuracy: {sklearn_accuracy:.4f}', fontsize=12, fontweight='bold')
+axes[1].set_ylabel('True Label')
+axes[1].set_xlabel('Predicted Label')
+
+plt.tight_layout()
+plt.savefig('confusion_matrices.png', dpi=100, bbox_inches='tight')
+plt.show()
+
+print("Confusion matrices saved!")
+
+
+# Cell 13: Visualization - Speed Comparison
+methods = ['Matrix-based', 'Traditional']
+train_times = [matrix_train_time*1000, traditional_train_time*1000]
+pred_times = [matrix_pred_time*1000, traditional_test_time*1000]
+
+fig, axes = plt.subplots(1, 2, figsize=(12, 5))
+
+# Training time
+colors_train = ['#2E86AB', '#A23B72']
+bars1 = axes[0].bar(methods, train_times, color=colors_train, alpha=0.8, edgecolor='black', linewidth=1.5)
+axes[0].set_ylabel('Time (ms)', fontsize=11, fontweight='bold')
+axes[0].set_title('Training Time Comparison', fontsize=12, fontweight='bold')
+axes[0].grid(axis='y', alpha=0.3)
+for i, (bar, val) in enumerate(zip(bars1, train_times)):
+    axes[0].text(bar.get_x() + bar.get_width()/2, val, f'{val:.2f} ms',
+                ha='center', va='bottom', fontweight='bold')
+
+# Prediction time
+bars2 = axes[1].bar(methods, pred_times, color=colors_train, alpha=0.8, edgecolor='black', linewidth=1.5)
+axes[1].set_ylabel('Time (ms)', fontsize=11, fontweight='bold')
+axes[1].set_title('Prediction Time Comparison', fontsize=12, fontweight='bold')
+axes[1].grid(axis='y', alpha=0.3)
+for i, (bar, val) in enumerate(zip(bars2, pred_times)):
+    axes[1].text(bar.get_x() + bar.get_width()/2, val, f'{val:.2f} ms',
+                ha='center', va='bottom', fontweight='bold')
+
+plt.tight_layout()
+plt.savefig('speed_comparison.png', dpi=100, bbox_inches='tight')
+plt.show()
+
+print("Speed comparison saved!")
+
+
+# Cell 14: Visualization - Accuracy Comparison
+accuracies = {
+    'Matrix-based': matrix_accuracy,
+    'Sklearn Tree': sklearn_accuracy,
+    'Traditional': traditional_test_acc
+}
+
+fig, ax = plt.subplots(figsize=(10, 6))
+
+methods_list = list(accuracies.keys())
+acc_values = list(accuracies.values())
+colors = ['#2E86AB', '#F18F01', '#C73E1D']
+
+bars = ax.bar(methods_list, acc_values, color=colors, alpha=0.8, edgecolor='black', linewidth=2)
+
+ax.set_ylabel('Accuracy', fontsize=12, fontweight='bold')
+ax.set_title('Test Set Accuracy Comparison\n(Depth = 2)', fontsize=13, fontweight='bold')
+ax.set_ylim([0, 1.0])
+ax.grid(axis='y', alpha=0.3)
+
+# Add value labels on bars
+for bar, val in zip(bars, acc_values):
+    ax.text(bar.get_x() + bar.get_width()/2, val + 0.02, f'{val:.4f}',
+           ha='center', va='bottom', fontweight='bold', fontsize=11)
+
+plt.tight_layout()
+plt.savefig('accuracy_comparison.png', dpi=100, bbox_inches='tight')
+plt.show()
+
+print("Accuracy comparison saved!")
+
+
+# Cell 15: Summary Report
+print("\n" + "="*60)
+print("FINAL SUMMARY REPORT")
+print("="*60)
+
+summary_data = {
+    'Method': ['Matrix-based', 'Traditional', 'Sklearn Tree'],
+    'Train Accuracy': [train_accuracy_matrix, traditional_train_acc, sklearn_tree.score(X_train, y_train)],
+    'Test Accuracy': [matrix_accuracy, traditional_test_acc, sklearn_accuracy],
+    'Train Time (ms)': [matrix_train_time*1000, traditional_train_time*1000, 0],
+    'Predict Time (ms)': [matrix_pred_time*1000, traditional_test_time*1000, 0]
+}
+
+summary_df = pd.DataFrame(summary_data)
+print("\n", summary_df.to_string(index=False))
+
+print("\n" + "="*60)
+print("KEY FINDINGS")
+print("="*60)
+print(f"✓ Matrix-based method achieves {matrix_accuracy:.4f} test accuracy")
+print(f"✓ Sklearn tree achieves {sklearn_accuracy:.4f} test accuracy")
+print(f"✓ Training speedup: {speedup_train:.2f}x (Matrix-based is {'faster' if speedup_train > 1 else 'slower'})")
+print(f"✓ Prediction speedup: {speedup_pred:.2f}x (Matrix-based is {'faster' if speedup_pred > 1 else 'slower'})")
+print("\n✓ Reproduction complete! Check the generated visualizations.")
